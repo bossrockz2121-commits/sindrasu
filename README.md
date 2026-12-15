@@ -1,67 +1,76 @@
-# Verify Gate Bot
+# Verify Gate — Bot + Dashboard
 
-Discord verification gate: channels stay locked until the member clicks **Yes**.
+Discord verification gate that works in **every server** the bot joins, plus a
+password protected web dashboard showing server and verification data.
 
 ## What it does
 
-- `/setup_verify #channel` locks every channel (`@everyone` loses `View Channel`)
-- Creates a `Verified` role that can see everything
-- Posts an embed: **I'M INTERESTED TO JOIN IN (SERVER NAME)** with `Yes` / `No`
-- **Yes** -> grants `Verified`, channels unlock, ephemeral confirmation
-- **No** -> no role, nothing unlocks
-- Buttons survive bot restarts (persistent `custom_id` + `bot.add_view()`)
+- New member joins -> gets `Unverified` role automatically
+- Every channel locked for `@everyone` except the verification channel
+- Panel posted: **I'M INTERESTED TO JOIN IN (SERVER NAME)** with `Verify` / `No`
+- `Verify` (button or `/verify`) -> `Verified` role, `Unverified` removed
+- Verification recorded in SQLite
+- Webhook notification posted (username, ID, server, time)
+- Dashboard shows servers, member counts, verified counts, recent verifications
+- **No GUILD_ID needed** - it syncs commands to every guild it is in
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/setup [#channel]` | Create roles, lock channels, post the panel |
+| `/setchannel #channel` | Set the verification channel and post the panel |
+| `/setrole @role` | Point at an existing verified role |
+| `/unverifiedrole @role` | Role given to new members on join |
+| `/verify` | User runs it to verify (same as the button) |
 
 ## Files
 
-| file             | purpose                          |
-| ---------------- | -------------------------------- |
-| `bot.py`         | the whole bot                    |
-| `requirements.txt` | deps                           |
-| `.env.example`   | template for your secrets        |
+| File | Purpose |
+| --- | --- |
+| `bot.py` | Discord client, commands, webhook notify, starts web thread |
+| `web.py` | Flask dashboard (login + stats) |
+| `db.py` | SQLite storage |
+| `templates/` | `login.html`, `dashboard.html` |
+| `requirements.txt` | deps |
 
-## Setup
+## Environment variables
 
-1. **Install deps**
+| Key | Value |
+| --- | --- |
+| `DISCORD_TOKEN` | bot token |
+| `DASHBOARD_PASSWORD` | dashboard password |
+| `SECRET_KEY` | random string, keeps sessions stable |
+| `WEBHOOK_URL` | optional Discord webhook |
+| `VERIFIED_ROLE_NAME` | default `Verified` |
+| `UNVERIFIED_ROLE_NAME` | default `Unverified` |
 
-   ```bash
-   python -m pip install -r requirements.txt
-   ```
+## Local run
 
-2. **Create the env file**
+```bash
+python -m pip install -r requirements.txt
+copy .env.example .env
+python bot.py
+```
 
-   ```bash
-   copy .env.example .env
-   ```
+Dashboard: http://localhost:8080
 
-   Then edit `.env`:
+## Render
 
-   ```
-   DISCORD_TOKEN=your_bot_token
-   GUILD_ID=your_server_id
-   VERIFIED_ROLE_NAME=Verified
-   ```
+- Build: `pip install -r requirements.txt`
+- Start: `python bot.py`
+- Env vars: as above, plus `PYTHON_VERSION=3.11.9`
 
-3. **Invite the bot** with scopes `bot` + `applications.commands`, permissions:
-   - Manage Roles
-   - Manage Channels
-   - Send Messages
-   - Embed Links
+## Requirements inside Discord
 
-4. **Move the bot role** above `Verified` in Server Settings -> Roles.
-   Without this, `add_roles` throws `Forbidden`.
-
-5. **Run**
-
-   ```bash
-   python bot.py
-   ```
-
-6. In the server, run `/setup_verify #verify-channel`.
+- Enable **SERVER MEMBERS INTENT** in the Developer Portal (Bot -> Privileged Gateway Intents)
+- Bot permissions: **Manage Roles**, **Manage Channels**
+- Bot role must sit **above** `Verified` and `Unverified` in the role list
 
 ## Notes
 
-- `GUILD_ID` is required. Global slash commands take up to an hour to appear;
-  guild-scoped ones are instant.
-- Channels the bot cannot manage are skipped and printed to console.
-- The `Verified` role must not have `Administrator` - it is a visibility role.
-- Rotate the token immediately if it is ever pasted anywhere public.
+- SQLite lives on the local disk. On Render's free tier the disk is reset on
+  every deploy, so verification history is lost unless a persistent disk or
+  Postgres is added.
+- The webhook receives identity data only (username, ID, avatar, server).
+  It never receives a user's Discord account token - that is not obtainable.

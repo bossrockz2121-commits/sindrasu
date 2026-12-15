@@ -1,74 +1,46 @@
-import json
 import os
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
+from werkzeug.serving import make_server
+
+import db
+import web
 
 load_dotenv()
 
 TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
-CONFIG_FILE = Path(os.environ.get("CONFIG_FILE", "config.json"))
-DATA_FILE = Path(os.environ.get("DATA_FILE", "verified.json"))
+WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
+VERIFIED_NAME = os.environ.get("VERIFIED_ROLE_NAME", "Verified")
+UNVERIFIED_NAME = os.environ.get("UNVERIFIED_ROLE_NAME", "Unverified")
 
 if not TOKEN:
     raise SystemExit("DISCORD_TOKEN missing - put it in .env")
 
 intents = discord.Intents.default()
-intents.members = True  # needed for on_member_join (enable in dev portal too)
+intents.members = True  # required for on_member_join
 
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 
 
 # --------------------------------------------------------------------------
-# storage
+# web server (dashboard) runs in a background thread
 # --------------------------------------------------------------------------
-def _read(path: Path) -> dict:
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, OSError):
-        return {}
+def start_web_server() -> None:
+    port = int(os.environ.get("PORT", "8080"))
+    server = make_server("0.0.0.0", port, web.app)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"[web] dashboard on 0.0.0.0:{port}", flush=True)
 
 
-def _write(path: Path, data: dict) -> None:
-    try:
-        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except OSError as exc:
-        print(f"[db] write {path.name} failed: {exc}", flush=True)
-
-
-def load_cfg() -> dict:
-    return _read(CONFIG_FILE)
-
-
-def cfg_for(guild_id: int) -> dict:
-    return load_cfg().get(str(guild_id), {})
-
-
-def set_cfg(guild_id: int, **kwargs) -> None:
-    cfg = load_cfg()
-    node = cfg.setdefault(str(guild_id), {})
-    node.update(kwargs)
-    _write(CONFIG_FILE, cfg)
-
-
-def record_verification(member: discord.Member) -> None:
-    db = _read(DATA_FILE)
-    db[str(member.id)] = {
-        "name": str(member),
-        "display": member.display_name,
-        "at": int(time.time()),
-    }
-    _write(DATA_FILE, db)
-
-
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
 def resolve_role(guild: discord.Guild, role_id) -> discord.Role | None:
     if not role_id:
         return None
@@ -78,56 +50,71 @@ def resolve_role(guild: discord.Guild, role_id) -> discord.Role | None:
         return None
 
 
-# --------------------------------------------------------------------------
-# render health endpoint
-# --------------------------------------------------------------------------
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-Type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"alive")
-
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-    def log_message(self, *_args):
-        pass
+def find_role(guild: discord.Guild, guild_id: int, key: str, name: str):
+    cfg = db.get_guild_config(guild_id)
+    role = resolve_role(guild, cfg.get(key))
+    if role is None:
+        role = discord.utils.get(guild.roles, name=name)
+    return role
 
 
-def start_health_server() -> None:
-    port = int(os.environ.get("PORT", "8080"))
-    server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"[health] listening on 0.0.0.0:{port}", flush=True)
+async def notify_webhook(guild: discord.Guild, member: discord.Member) -> None:
+    """Identity notification only - username, id, server. No tokens."""
+    if not WEBHOOK_URL:
+        return
+
+    payload = {
+        "username": "Verify Gate",
+        "embeds": [
+            {
+                "title": "Member Verified",
+                "color": 0x57F287,
+                "thumbnail": {"url": member.display_avatar.url},
+                "fields": [
+                    {
+                        "name": "User",
+                        "value": f"{member} (`{member.id}`)",
+                        "inline": True,
+                    },
+                    {
+                        "name": "Server",
+                        "value": f"{guild.name} (`{guild.id}`)",
+                        "inline": True,
+                    },
+                    {
+                        "name": "Time",
+                        "value": f"<t:{int(time.time())}:F>",
+                        "inline": False,
+                    },
+                ],
+            }
+        ],
+    }
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(WEBHOOK_URL, json=payload, timeout=10) as resp:
+                if resp.status >= 300:
+                    print(f"[webhook] status {resp.status}", flush=True)
+    except Exception as exc:
+        print(f"[webhook] failed: {exc}", flush=True)
 
 
 # --------------------------------------------------------------------------
 # verification core
 # --------------------------------------------------------------------------
 async def do_verify(interaction: discord.Interaction) -> None:
-    """Shared by /verify and the panel button."""
     guild = interaction.guild
     if guild is None:
-        await interaction.response.send_message(
-            "Server la dhaan use pannu.", ephemeral=True
-        )
+        await interaction.response.send_message("Server la dhaan use pannu.", ephemeral=True)
         return
 
-    cfg = cfg_for(guild.id)
-    verified = resolve_role(guild, cfg.get("verified_role_id"))
-    unverified = resolve_role(guild, cfg.get("unverified_role_id"))
-
-    # fallback: config lost (redeploy) but the roles still exist in Discord
-    if verified is None:
-        verified = discord.utils.get(guild.roles, name="Verified")
-    if unverified is None:
-        unverified = discord.utils.get(guild.roles, name="Unverified")
+    verified = find_role(guild, guild.id, "verified_role_id", VERIFIED_NAME)
+    unverified = find_role(guild, guild.id, "unverified_role_id", UNVERIFIED_NAME)
 
     if verified is None:
         await interaction.response.send_message(
-            "Verified role set aagala. Admin `/setrole` run panna sollu.",
+            "Verified role set aagala. Admin `/setup` illa `/setrole` run panna sollu.",
             ephemeral=True,
         )
         return
@@ -148,15 +135,21 @@ async def do_verify(interaction: discord.Interaction) -> None:
         )
         return
 
-    record_verification(member)
+    db.add_verified(
+        guild.id,
+        member.id,
+        str(member),
+        member.display_name,
+        member.display_avatar.url,
+    )
+    await notify_webhook(guild, member)
+
     await interaction.response.send_message(
         "✅ Verified. Ellam channels ippo visible.", ephemeral=True
     )
 
 
 class VerifyPanel(discord.ui.View):
-    """Persistent panel - roles resolved at click time from config."""
-
     def __init__(self):
         super().__init__(timeout=None)
 
@@ -185,10 +178,9 @@ async def lock_channels(
     unverified: discord.Role | None,
     verify_channel_id: int | None,
 ) -> int:
-    """Lock every channel except the verification channel. Returns count."""
     done = 0
     for channel in guild.channels:
-        is_verify = verify_channel_id and channel.id == int(verify_channel_id)
+        is_verify = bool(verify_channel_id) and channel.id == int(verify_channel_id)
         try:
             ow = channel.overwrites_for(guild.default_role)
             ow.view_channel = True if is_verify else False
@@ -215,7 +207,9 @@ async def lock_channels(
     return done
 
 
-async def get_or_create_role(guild: discord.Guild, name: str, colour) -> discord.Role:
+async def get_or_create_role(
+    guild: discord.Guild, name: str, colour: discord.Colour
+) -> discord.Role:
     role = discord.utils.get(guild.roles, name=name)
     if role is None:
         role = await guild.create_role(
@@ -225,12 +219,12 @@ async def get_or_create_role(guild: discord.Guild, name: str, colour) -> discord
     return role
 
 
-async def post_panel(guild: discord.Guild, channel: discord.abc.Messageable) -> None:
+async def post_panel(guild: discord.Guild, channel) -> None:
     embed = discord.Embed(
         title="Verification Required",
         description=(
             f"**I'M INTERESTED TO JOIN IN {guild.name.upper()}**\n\n"
-            "**Verify** button click pannu - ellam channels unlock aagum.\n"
+            "**Verify** click pannu - ellam channels unlock aagum.\n"
             "**No** click panna locked ah irukum."
         ),
         colour=discord.Colour.green(),
@@ -247,12 +241,13 @@ async def on_ready():
     print(f"logged in as {bot.user} ({bot.user.id})", flush=True)
     print(f"in {len(bot.guilds)} server(s)", flush=True)
 
-    bot.add_view(VerifyPanel())  # persistent buttons
+    bot.add_view(VerifyPanel())
 
     names = [c.name for c in tree.get_commands()]
     print(f"[tree] {len(names)} command(s): {names}", flush=True)
 
     for guild in bot.guilds:
+        db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
         print(f"[guild] {guild.name} | ID: {guild.id}", flush=True)
         try:
             synced = await tree.sync(guild=guild)
@@ -262,12 +257,24 @@ async def on_ready():
 
 
 @bot.event
+async def on_guild_join(guild: discord.Guild):
+    print(f"[join] {guild.name} ({guild.id})", flush=True)
+    db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
+    try:
+        await tree.sync(guild=guild)
+    except Exception as exc:
+        print(f"[sync] join sync failed: {exc}", flush=True)
+
+
+@bot.event
+async def on_guild_remove(guild: discord.Guild):
+    print(f"[leave] {guild.name} ({guild.id})", flush=True)
+    db.remove_guild(guild.id)
+
+
+@bot.event
 async def on_member_join(member: discord.Member):
-    """New member ku unverified role kudu."""
-    cfg = cfg_for(member.guild.id)
-    unverified = resolve_role(member.guild, cfg.get("unverified_role_id"))
-    if unverified is None:
-        unverified = discord.utils.get(member.guild.roles, name="Unverified")
+    unverified = find_role(member.guild, member.guild.id, "unverified_role_id", UNVERIFIED_NAME)
     if unverified is None:
         return
     try:
@@ -292,22 +299,20 @@ async def setup_cmd(
         return
 
     await interaction.response.defer(ephemeral=True)
-    cfg = cfg_for(guild.id)
 
-    verified = resolve_role(guild, cfg.get("verified_role_id"))
+    verified = find_role(guild, guild.id, "verified_role_id", VERIFIED_NAME)
     if verified is None:
-        verified = await get_or_create_role(
-            guild, "Verified", discord.Colour.green()
-        )
+        verified = await get_or_create_role(guild, VERIFIED_NAME, discord.Colour.green())
 
-    unverified = resolve_role(guild, cfg.get("unverified_role_id"))
+    unverified = find_role(guild, guild.id, "unverified_role_id", UNVERIFIED_NAME)
     if unverified is None:
         unverified = await get_or_create_role(
-            guild, "Unverified", discord.Colour.greyple()
+            guild, UNVERIFIED_NAME, discord.Colour.greyple()
         )
 
     target = channel or interaction.channel
-    set_cfg(
+    db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
+    db.set_guild_config(
         guild.id,
         verified_role_id=verified.id,
         unverified_role_id=unverified.id,
@@ -342,7 +347,8 @@ async def setchannel_cmd(
         return
 
     await interaction.response.defer(ephemeral=True)
-    set_cfg(guild.id, verify_channel_id=channel.id)
+    db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
+    db.set_guild_config(guild.id, verify_channel_id=channel.id)
     await post_panel(guild, channel)
     await interaction.followup.send(
         f"Verify channel set: {channel.mention} - panel post aachu.", ephemeral=True
@@ -358,7 +364,8 @@ async def setrole_cmd(interaction: discord.Interaction, role: discord.Role):
         await interaction.response.send_message("Server only.", ephemeral=True)
         return
 
-    set_cfg(guild.id, verified_role_id=role.id)
+    db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
+    db.set_guild_config(guild.id, verified_role_id=role.id)
     await interaction.response.send_message(
         f"Verified role set: {role.mention}", ephemeral=True
     )
@@ -373,7 +380,8 @@ async def unverifiedrole_cmd(interaction: discord.Interaction, role: discord.Rol
         await interaction.response.send_message("Server only.", ephemeral=True)
         return
 
-    set_cfg(guild.id, unverified_role_id=role.id)
+    db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
+    db.set_guild_config(guild.id, unverified_role_id=role.id)
     await interaction.response.send_message(
         f"Unverified role set: {role.mention}\n"
         "Ipirundhu join panra ellam ku idhu auto assign aagum.",
@@ -387,7 +395,8 @@ async def verify_cmd(interaction: discord.Interaction):
 
 
 if __name__ == "__main__":
+    db.init_db()
     names = [c.name for c in tree.get_commands()]
     print(f"[boot] {len(names)} command(s): {names}", flush=True)
-    start_health_server()
+    start_web_server()
     bot.run(TOKEN)
