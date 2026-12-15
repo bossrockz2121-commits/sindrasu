@@ -17,6 +17,8 @@ TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
 WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip()
 VERIFIED_NAME = os.environ.get("VERIFIED_ROLE_NAME", "Verified")
 UNVERIFIED_NAME = os.environ.get("UNVERIFIED_ROLE_NAME", "Unverified")
+COOLDOWN_SECONDS = int(os.environ.get("RETRY_COOLDOWN", "120"))
+AUTO_SETUP = os.environ.get("AUTO_SETUP", "0") == "1"  # off by default - owner runs /verify_setup
 
 if not TOKEN:
     raise SystemExit("DISCORD_TOKEN missing - put it in .env")
@@ -27,9 +29,12 @@ intents.members = True  # required for on_member_join
 bot = discord.Client(intents=intents)
 tree = app_commands.CommandTree(bot)
 
+# (guild_id, user_id) -> epoch seconds when they may retry
+_cooldowns: dict[tuple[int, int], float] = {}
+
 
 # --------------------------------------------------------------------------
-# web server (dashboard) runs in a background thread
+# web server (dashboard) in a background thread
 # --------------------------------------------------------------------------
 def start_web_server() -> None:
     port = int(os.environ.get("PORT", "8080"))
@@ -50,12 +55,25 @@ def resolve_role(guild: discord.Guild, role_id) -> discord.Role | None:
         return None
 
 
-def find_role(guild: discord.Guild, guild_id: int, key: str, name: str):
-    cfg = db.get_guild_config(guild_id)
+def find_role(guild: discord.Guild, key: str, name: str):
+    cfg = db.get_guild_config(guild.id)
     role = resolve_role(guild, cfg.get(key))
     if role is None:
         role = discord.utils.get(guild.roles, name=name)
     return role
+
+
+def cooldown_left(guild_id: int, user_id: int) -> int:
+    until = _cooldowns.get((guild_id, user_id), 0)
+    return max(0, int(until - time.time()))
+
+
+def set_cooldown(guild_id: int, user_id: int) -> None:
+    _cooldowns[(guild_id, user_id)] = time.time() + COOLDOWN_SECONDS
+
+
+def mmss(seconds: int) -> str:
+    return f"{seconds // 60}:{seconds % 60:02d}"
 
 
 async def notify_webhook(guild: discord.Guild, member: discord.Member) -> None:
@@ -71,21 +89,9 @@ async def notify_webhook(guild: discord.Guild, member: discord.Member) -> None:
                 "color": 0x57F287,
                 "thumbnail": {"url": member.display_avatar.url},
                 "fields": [
-                    {
-                        "name": "User",
-                        "value": f"{member} (`{member.id}`)",
-                        "inline": True,
-                    },
-                    {
-                        "name": "Server",
-                        "value": f"{guild.name} (`{guild.id}`)",
-                        "inline": True,
-                    },
-                    {
-                        "name": "Time",
-                        "value": f"<t:{int(time.time())}:F>",
-                        "inline": False,
-                    },
+                    {"name": "User", "value": f"{member} (`{member.id}`)", "inline": True},
+                    {"name": "Server", "value": f"{guild.name} (`{guild.id}`)", "inline": True},
+                    {"name": "Time", "value": f"<t:{int(time.time())}:F>", "inline": False},
                 ],
             }
         ],
@@ -109,19 +115,26 @@ async def do_verify(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Server la dhaan use pannu.", ephemeral=True)
         return
 
-    verified = find_role(guild, guild.id, "verified_role_id", VERIFIED_NAME)
-    unverified = find_role(guild, guild.id, "unverified_role_id", UNVERIFIED_NAME)
+    member = interaction.user
+    left = cooldown_left(guild.id, member.id)
+    if left > 0:
+        await interaction.response.send_message(
+            f"⏳ **{mmss(left)}** kazhichu retry pannu.", ephemeral=True
+        )
+        return
+
+    verified = find_role(guild, "verified_role_id", VERIFIED_NAME)
+    unverified = find_role(guild, "unverified_role_id", UNVERIFIED_NAME)
 
     if verified is None:
         await interaction.response.send_message(
-            "Verified role set aagala. Admin `/setup` illa `/setrole` run panna sollu.",
+            "Verified role set aagala. Admin `/verify_setup` run panna sollu.",
             ephemeral=True,
         )
         return
 
-    member = interaction.user
     if verified in member.roles:
-        await interaction.response.send_message("Already verified.", ephemeral=True)
+        await interaction.response.send_message("Already verified ✅", ephemeral=True)
         return
 
     try:
@@ -136,11 +149,7 @@ async def do_verify(interaction: discord.Interaction) -> None:
         return
 
     db.add_verified(
-        guild.id,
-        member.id,
-        str(member),
-        member.display_name,
-        member.display_avatar.url,
+        guild.id, member.id, str(member), member.display_name, member.display_avatar.url
     )
     await notify_webhook(guild, member)
 
@@ -154,21 +163,24 @@ class VerifyPanel(discord.ui.View):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Verify",
-        style=discord.ButtonStyle.success,
-        custom_id="verify_panel:yes",
+        label="YES", style=discord.ButtonStyle.success, custom_id="verify_panel:yes"
     )
-    async def verify_button(self, interaction: discord.Interaction, _button):
+    async def yes(self, interaction: discord.Interaction, _button):
         await do_verify(interaction)
 
     @discord.ui.button(
-        label="No",
-        style=discord.ButtonStyle.secondary,
-        custom_id="verify_panel:no",
+        label="NO", style=discord.ButtonStyle.danger, custom_id="verify_panel:no"
     )
-    async def no_button(self, interaction: discord.Interaction, _button):
+    async def no(self, interaction: discord.Interaction, _button):
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("Server only.", ephemeral=True)
+            return
+
+        set_cooldown(guild.id, interaction.user.id)
         await interaction.response.send_message(
-            "Okay - locked ah iru.", ephemeral=True
+            f"❌ Locked. **{mmss(COOLDOWN_SECONDS)}** kazhichu thirumba try pannalam.",
+            ephemeral=True,
         )
 
 
@@ -221,16 +233,67 @@ async def get_or_create_role(
 
 async def post_panel(guild: discord.Guild, channel) -> None:
     embed = discord.Embed(
-        title="Verification Required",
+        title=f"IM INTRESTED TO JOIN {guild.name.upper()}",
         description=(
-            f"**I'M INTERESTED TO JOIN IN {guild.name.upper()}**\n\n"
-            "**Verify** click pannu - ellam channels unlock aagum.\n"
-            "**No** click panna locked ah irukum."
+            "**YES** click pannu - ellam channels unlock aagum.\n"
+            "**NO** click panna locked ah irukum, 2 minutes kazhichu retry pannalam."
         ),
         colour=discord.Colour.green(),
     )
     embed.set_footer(text=guild.name)
     await channel.send(embed=embed, view=VerifyPanel())
+
+
+async def pick_verify_channel(guild: discord.Guild):
+    """Prefer a #verify channel, else the first usable text channel."""
+    channel = discord.utils.find(
+        lambda c: c.name.lower() in {"verify", "verification", "verify-here"},
+        guild.text_channels,
+    )
+    if channel is not None:
+        return channel
+
+    for candidate in guild.text_channels:
+        perms = candidate.permissions_for(guild.me)
+        if perms.send_messages and perms.embed_links and perms.view_channel:
+            return candidate
+    return None
+
+
+async def auto_setup(guild: discord.Guild) -> bool:
+    """Runs on every guild join - no commands needed."""
+    try:
+        verified = await get_or_create_role(
+            guild, VERIFIED_NAME, discord.Colour.green()
+        )
+        unverified = await get_or_create_role(
+            guild, UNVERIFIED_NAME, discord.Colour.greyple()
+        )
+
+        db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
+
+        channel = await pick_verify_channel(guild)
+        if channel is None:
+            print(f"[auto] {guild.name}: no usable channel", flush=True)
+            return False
+
+        db.set_guild_config(
+            guild.id,
+            verified_role_id=verified.id,
+            unverified_role_id=unverified.id,
+            verify_channel_id=channel.id,
+        )
+
+        locked = await lock_channels(guild, verified, unverified, channel.id)
+        await post_panel(guild, channel)
+        print(
+            f"[auto] {guild.name}: locked {locked} channel(s), panel in #{channel.name}",
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"[auto] {guild.name} FAILED: {exc}", flush=True)
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -255,15 +318,22 @@ async def on_ready():
         except Exception as exc:
             print(f"[sync] {guild.name} FAILED: {exc}", flush=True)
 
+        cfg = db.get_guild_config(guild.id)
+        if AUTO_SETUP and not cfg.get("verified_role_id"):
+            await auto_setup(guild)
+
 
 @bot.event
 async def on_guild_join(guild: discord.Guild):
     print(f"[join] {guild.name} ({guild.id})", flush=True)
     db.upsert_guild(guild.id, guild.name, guild.member_count or 0)
     try:
-        await tree.sync(guild=guild)
+        synced = await tree.sync(guild=guild)
+        print(f"[sync] joined {guild.name}: {len(synced)} command(s)", flush=True)
     except Exception as exc:
         print(f"[sync] join sync failed: {exc}", flush=True)
+    if AUTO_SETUP:
+        await auto_setup(guild)
 
 
 @bot.event
@@ -274,7 +344,7 @@ async def on_guild_remove(guild: discord.Guild):
 
 @bot.event
 async def on_member_join(member: discord.Member):
-    unverified = find_role(member.guild, member.guild.id, "unverified_role_id", UNVERIFIED_NAME)
+    unverified = find_role(member.guild, "unverified_role_id", UNVERIFIED_NAME)
     if unverified is None:
         return
     try:
@@ -286,10 +356,10 @@ async def on_member_join(member: discord.Member):
 # --------------------------------------------------------------------------
 # commands
 # --------------------------------------------------------------------------
-@tree.command(name="setup", description="Verification system setup pannum")
-@app_commands.describe(channel="Verification panel post panna channel")
+@tree.command(name="verify_setup", description="Verification panel post pannum")
+@app_commands.describe(channel="Panel post panna channel")
 @app_commands.default_permissions(administrator=True)
-async def setup_cmd(
+async def verify_setup(
     interaction: discord.Interaction,
     channel: discord.TextChannel | None = None,
 ):
@@ -300,11 +370,11 @@ async def setup_cmd(
 
     await interaction.response.defer(ephemeral=True)
 
-    verified = find_role(guild, guild.id, "verified_role_id", VERIFIED_NAME)
+    verified = find_role(guild, "verified_role_id", VERIFIED_NAME)
     if verified is None:
         verified = await get_or_create_role(guild, VERIFIED_NAME, discord.Colour.green())
 
-    unverified = find_role(guild, guild.id, "unverified_role_id", UNVERIFIED_NAME)
+    unverified = find_role(guild, "unverified_role_id", UNVERIFIED_NAME)
     if unverified is None:
         unverified = await get_or_create_role(
             guild, UNVERIFIED_NAME, discord.Colour.greyple()
@@ -338,9 +408,7 @@ async def setup_cmd(
 @tree.command(name="setchannel", description="Verification channel select pannum")
 @app_commands.describe(channel="Panel post panna channel")
 @app_commands.default_permissions(administrator=True)
-async def setchannel_cmd(
-    interaction: discord.Interaction, channel: discord.TextChannel
-):
+async def setchannel_cmd(interaction: discord.Interaction, channel: discord.TextChannel):
     guild = interaction.guild
     if guild is None:
         await interaction.response.send_message("Server only.", ephemeral=True)
