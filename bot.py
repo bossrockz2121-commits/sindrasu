@@ -27,7 +27,7 @@ tree = app_commands.CommandTree(bot)
 
 
 # --------------------------------------------------------------------------
-# tiny persistent store - survives restarts on a normal disk
+# tiny persistent store
 # --------------------------------------------------------------------------
 def load_db() -> dict:
     if not DATA_FILE.exists():
@@ -42,7 +42,7 @@ def save_db(db: dict) -> None:
     try:
         DATA_FILE.write_text(json.dumps(db, indent=2), encoding="utf-8")
     except OSError as exc:
-        print(f"[db] save failed: {exc}")
+        print(f"[db] save failed: {exc}", flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -67,7 +67,7 @@ def start_health_server() -> None:
     port = int(os.environ.get("PORT", "8080"))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(f"[health] listening on 0.0.0.0:{port}")
+    print(f"[health] listening on 0.0.0.0:{port}", flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -115,7 +115,6 @@ class VerifyView(discord.ui.View):
         custom_id="verify_gate:no",
     )
     async def no(self, interaction: discord.Interaction, _button):
-        # no role granted, nothing unlocked
         await interaction.response.send_message(
             "Okay - you stay locked out.", ephemeral=True
         )
@@ -140,8 +139,7 @@ async def log_verification(guild: discord.Guild, member: discord.Member) -> None
     if channel is None:
         return
 
-    db = load_db()
-    total = len(db)
+    total = len(load_db())
 
     embed = discord.Embed(
         title="Member Verified",
@@ -156,7 +154,7 @@ async def log_verification(guild: discord.Guild, member: discord.Member) -> None
     try:
         await channel.send(embed=embed)
     except discord.Forbidden:
-        print(f"[log] no permission to post in #{channel.name}")
+        print(f"[log] no permission to post in #{channel.name}", flush=True)
 
 
 async def get_or_create_role(guild: discord.Guild) -> discord.Role:
@@ -168,7 +166,7 @@ async def get_or_create_role(guild: discord.Guild) -> discord.Role:
             mentionable=False,
             reason="Verification gate setup",
         )
-        print(f"[role] created {VERIFIED_ROLE}")
+        print(f"[role] created {VERIFIED_ROLE} in {guild.name}", flush=True)
     return role
 
 
@@ -188,7 +186,7 @@ async def lock_all_channels(guild: discord.Guild, role: discord.Role) -> None:
                 role, overwrite=overwrites, reason="Verify gate unlock"
             )
         except discord.Forbidden:
-            print(f"[skip] no Manage Channels on #{channel.name}")
+            print(f"[skip] no Manage Channels on #{channel.name}", flush=True)
 
 
 # --------------------------------------------------------------------------
@@ -196,21 +194,18 @@ async def lock_all_channels(guild: discord.Guild, role: discord.Role) -> None:
 # --------------------------------------------------------------------------
 @bot.event
 async def on_ready():
-    print(f"logged in as {bot.user} ({bot.user.id})")
+    print(f"logged in as {bot.user} ({bot.user.id})", flush=True)
+    print(f"in {len(bot.guilds)} server(s)", flush=True)
 
-    guild = bot.get_guild(GUILD_ID) if GUILD_ID else None
-    if guild is None:
-        print("GUILD_ID invalid or bot not in that server - fix env vars")
-        return
-
-    role = await get_or_create_role(guild)
-    bot.add_view(VerifyView(role))  # re-attach persistent buttons after restart
-
-    try:
-        synced = await tree.sync(guild=discord.Object(id=GUILD_ID))
-        print(f"synced {len(synced)} command(s)")
-    except Exception as exc:
-        print(f"sync failed: {exc}")
+    for guild in bot.guilds:
+        print(f"[guild] {guild.name} | ID: {guild.id}", flush=True)
+        try:
+            role = await get_or_create_role(guild)
+            bot.add_view(VerifyView(role))
+            synced = await tree.sync(guild=guild)
+            print(f"[sync] {guild.name}: {len(synced)} command(s)", flush=True)
+        except Exception as exc:
+            print(f"[sync] {guild.name} FAILED: {exc}", flush=True)
 
 
 @tree.command(name="setup_verify", description="Lock the server and post the gate")
@@ -258,10 +253,9 @@ async def verify_stats(interaction: discord.Interaction):
         description=f"**Total verified:** `{total}`",
         colour=discord.Colour.green(),
     )
-    if lines:
-        embed.add_field(name="Last 10", value="\n".join(lines), inline=False)
-    else:
-        embed.add_field(name="Last 10", value="none yet", inline=False)
+    embed.add_field(
+        name="Last 10", value="\n".join(lines) if lines else "none yet", inline=False
+    )
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -271,11 +265,15 @@ async def verify_stats(interaction: discord.Interaction):
 async def unverify(interaction: discord.Interaction, member: discord.Member):
     role = discord.utils.get(interaction.guild.roles, name=VERIFIED_ROLE)
     if role is None:
-        await interaction.response.send_message("No Verified role found.", ephemeral=True)
+        await interaction.response.send_message(
+            "No Verified role found.", ephemeral=True
+        )
         return
 
     if role not in member.roles:
-        await interaction.response.send_message("That member is not verified.", ephemeral=True)
+        await interaction.response.send_message(
+            "That member is not verified.", ephemeral=True
+        )
         return
 
     await member.remove_roles(role, reason="Manual unverify")
@@ -283,7 +281,9 @@ async def unverify(interaction: discord.Interaction, member: discord.Member):
     db.pop(str(member.id), None)
     save_db(db)
 
-    await interaction.response.send_message(f"{member.mention} unverified.", ephemeral=True)
+    await interaction.response.send_message(
+        f"{member.mention} unverified.", ephemeral=True
+    )
 
 
 if __name__ == "__main__":
