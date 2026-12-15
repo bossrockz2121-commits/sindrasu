@@ -17,14 +17,31 @@ app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(24).hex()
 
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "").strip()
+DEFAULT_PASSWORDS = {"avsvasaontop", "dashboardpassword"}
 
 
 def normalize(value: str) -> str:
-    """Spaces and case don't matter - AVS VASA ON TOP == AVSVASAONTOP."""
-    return "".join(str(value).split()).lower()
+    """Spaces, quotes and case never matter."""
+    cleaned = "".join(str(value).split())
+    return cleaned.strip("\"'`").lower()
 
 
-PASSWORD_KEY = normalize(PASSWORD)
+def password_ok(given: str) -> bool:
+    key = normalize(given)
+    if not key:
+        return False
+    if PASSWORD and key == normalize(PASSWORD):
+        return True
+    return key in DEFAULT_PASSWORDS
+
+
+PASSWORD_KEY = normalize(PASSWORD) or "default"
+
+print(
+    f"[web] password source: {'env' if PASSWORD else 'default'} "
+    f"(accepts: env value, avsvasaontop, dashboardpassword)",
+    flush=True,
+)
 
 
 LOGIN_HTML = """<!doctype html>
@@ -32,7 +49,7 @@ LOGIN_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Login - Verify Panel</title>
+<title>LOTTIE</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -47,8 +64,7 @@ LOGIN_HTML = """<!doctype html>
     background: #111729; border: 1px solid #253055; border-radius: 14px;
     box-shadow: 0 20px 60px rgba(0,0,0,.55);
   }
-  h1 { margin: 0 0 6px; font-size: 18px; letter-spacing: .5px; }
-  p.sub { margin: 0 0 24px; font-size: 12px; color: #7f8bb5; }
+  h1 { margin: 0 0 24px; font-size: 30px; letter-spacing: 6px; text-align: center; font-weight: 700; }
   input {
     width: 100%; padding: 12px 14px; border-radius: 9px;
     border: 1px solid #2c3860; background: #0b1020; color: #e6ebff;
@@ -66,8 +82,7 @@ LOGIN_HTML = """<!doctype html>
 </head>
 <body>
   <form method="post">
-    <h1>Verify Panel</h1>
-    <p class="sub">Password podu, ulla po</p>
+    <h1>LOTTIE</h1>
     <input type="password" name="password" placeholder="Password" autofocus autocomplete="current-password">
     <button type="submit">Enter</button>
     {% if error %}<p class="err">{{ error }}</p>{% endif %}
@@ -220,7 +235,7 @@ def login():
     error = None
     if request.method == "POST":
         given = request.form.get("password", "")
-        if PASSWORD_KEY and normalize(given) == PASSWORD_KEY:
+        if password_ok(given):
             session["auth"] = True
             return redirect(url_for("dashboard"))
         error = "Wrong password"
