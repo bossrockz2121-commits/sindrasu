@@ -19,6 +19,14 @@ app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(24).hex()
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "").strip()
 
 
+def normalize(value: str) -> str:
+    """Spaces and case don't matter - AVS VASA ON TOP == AVSVASAONTOP."""
+    return "".join(str(value).split()).lower()
+
+
+PASSWORD_KEY = normalize(PASSWORD)
+
+
 LOGIN_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -212,7 +220,7 @@ def login():
     error = None
     if request.method == "POST":
         given = request.form.get("password", "")
-        if PASSWORD and given == PASSWORD:
+        if PASSWORD_KEY and normalize(given) == PASSWORD_KEY:
             session["auth"] = True
             return redirect(url_for("dashboard"))
         error = "Wrong password"
